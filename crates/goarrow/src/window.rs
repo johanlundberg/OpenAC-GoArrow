@@ -553,6 +553,15 @@ impl Window {
         self.panel.show(host, true);
     }
 
+    /// From reads "Where I stand" again (the control service plans from
+    /// there).
+    pub(crate) fn reset_from(&mut self) {
+        WHERE_I_STAND.clone_into(&mut self.from_text);
+        if self.editing == Some(Field::From) {
+            self.editing = None;
+        }
+    }
+
     /// Opens the window on its Places tab with one place found and
     /// selected (the map's Show Details).
     pub fn show_place(&mut self, host: &mut Host<'_>, name: &str) {

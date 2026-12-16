@@ -96,11 +96,10 @@ pub fn report(
         state,
         object_id,
         remaining_meters,
-        replans: 0,
         reason: reason.map(str::to_owned),
-        blocked_by_object_id: 0,
         revision,
-        owner: None,
+        // Nothing blocked it; also the fields later clients add.
+        ..GoToReport::default()
     }
 }
 

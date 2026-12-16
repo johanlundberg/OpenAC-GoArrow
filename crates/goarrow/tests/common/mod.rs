@@ -9,10 +9,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ac_plugin_abi::Wire;
-use ac_plugin_abi::navigation::NavigationSnapshot;
+use ac_plugin_abi::items::{ItemResult, ItemStatus};
+use ac_plugin_abi::navigation::{
+    GoToPlace, GoToReport, GoToState, NavigationSnapshot, NavigationStatus,
+};
 use ac_plugin_abi::net::{HttpReply, HttpRequest, NetError, NetEvent};
 use ac_plugin_abi::storage::{StorageKey, StorageWrite};
-use ac_plugin_abi::world::Position;
+use ac_plugin_abi::world::{Position, WorldObject};
 use ac_plugin_ui::UiResources;
 use goarrow::GoArrow;
 use goarrow::settings::{SETTINGS_KEY, Settings};
@@ -90,6 +93,18 @@ pub struct Sim {
     /// The plugin may download places at start (otherwise the settings it
     /// reads say it may not).
     pub download_at_start: bool,
+    /// How the client answers a walk; none leaves walks to the fake host,
+    /// which has no navigation.
+    pub walk_answer: Option<NavigationStatus>,
+    /// The latest walk report.
+    pub report: GoToReport,
+    /// Where the plugin asked to walk: map coordinates, north-south first.
+    pub walks: Vec<(f64, f64)>,
+    /// The objects walked to and used.
+    pub walked_to: Vec<u32>,
+    pub used: Vec<u32>,
+    /// The objects the client knows.
+    pub objects: Vec<WorldObject>,
 }
 
 impl Sim {
@@ -102,7 +117,26 @@ impl Sim {
             snapshot: NavigationSnapshot::default(),
             http: Vec::new(),
             download_at_start: false,
+            walk_answer: None,
+            report: GoToReport::default(),
+            walks: Vec::new(),
+            walked_to: Vec::new(),
+            used: Vec::new(),
+            objects: Vec::new(),
         }
+    }
+
+    fn started_walk(&mut self, answer: NavigationStatus) -> Vec<u8> {
+        if answer == NavigationStatus::Accepted {
+            self.report = GoToReport {
+                sequence: self.report.sequence + 1,
+                revision: self.report.revision + 1,
+                state: GoToState::Walking,
+                owner: Some("openac.goarrow".to_owned()),
+                ..GoToReport::default()
+            };
+        }
+        answer.to_bytes()
     }
 
     /// Settings saved with the map shown (it starts hidden).
@@ -173,6 +207,36 @@ impl Transport for Sim {
                 Ok::<(), String>(()).to_bytes()
             }
             Import::NavigationSnapshot => self.snapshot.to_bytes(),
+            Import::NavigationGoToPlace if self.walk_answer.is_some() => {
+                let place: GoToPlace = decode(bytes);
+                self.walks
+                    .push((place.position.north_south, place.position.east_west));
+                self.started_walk(self.walk_answer.unwrap())
+            }
+            Import::NavigationGoTo if self.walk_answer.is_some() => {
+                let (id, _): (u32, f32) = decode(bytes);
+                self.walked_to.push(id);
+                self.started_walk(self.walk_answer.unwrap())
+            }
+            Import::NavigationGoToReport if self.walk_answer.is_some() => self.report.to_bytes(),
+            Import::NavigationStopGoTo if self.walk_answer.is_some() => {
+                self.report.state = GoToState::Stopped;
+                self.report.revision += 1;
+                NavigationStatus::Accepted.to_bytes()
+            }
+            Import::WorldObjects if !self.objects.is_empty() => self.objects.to_bytes(),
+            Import::WorldObject if !self.objects.is_empty() => {
+                let id: u32 = decode(bytes);
+                self.objects
+                    .iter()
+                    .find(|o| o.object_id == id)
+                    .cloned()
+                    .to_bytes()
+            }
+            Import::WorldActivate if self.walk_answer.is_some() => {
+                self.used.push(decode(bytes));
+                ItemResult::of(ItemStatus::Started).to_bytes()
+            }
             // The SDK's fake host does not route a decoded image to the
             // client's UI state; the client does.
             Import::UiImageDecode => {

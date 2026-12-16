@@ -28,6 +28,8 @@
 //! - [`plugin`]: [`GoArrow`], the plugin: lifecycle, destinations, route
 //!   work, location data, corrections, recalls and marks;
 //! - [`commands`]: the `/go` commands;
+//! - `control`: the service other plugins and the client's AI agent travel
+//!   with;
 //! - [`settings`]: the settings file;
 //! - [`data`]: where the data lives, the download check, load jobs;
 //! - [`window`]: the window (`markup/goarrow.xml`) and its bindings;
@@ -45,6 +47,7 @@
 
 pub mod ace_portals;
 pub mod commands;
+mod control;
 pub mod coords;
 pub mod corrections;
 pub mod data;

@@ -557,6 +557,7 @@ fn selecting_another_object_marks_the_object_destination_unavailable() {
         h.send(Event::SelectionChanged(SelectionChange {
             previous: None,
             selected,
+            source: ac_plugin_abi::world::selection_source::MOUSE,
         }));
     };
     select(&mut h, Some(0x8000_0001));

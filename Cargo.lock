@@ -4,23 +4,38 @@ version = 4
 
 [[package]]
 name = "ac-plugin-abi"
-version = "0.1.10"
-source = "git+https://github.com/eriknihlen/openac-rust?rev=9bd16efeb3df25898102401e22b7d083be62f1b2#9bd16efeb3df25898102401e22b7d083be62f1b2"
+version = "0.2.21"
+source = "git+https://github.com/eriknihlen/OpenAC?rev=83a7ca33d599b10b0932ec16195ee7617131f39b#83a7ca33d599b10b0932ec16195ee7617131f39b"
 dependencies = [
  "ac-plugin-ui",
+ "ac-plugin-version",
+]
+
+[[package]]
+name = "ac-plugin-icon"
+version = "0.2.21"
+source = "git+https://github.com/eriknihlen/OpenAC?rev=83a7ca33d599b10b0932ec16195ee7617131f39b#83a7ca33d599b10b0932ec16195ee7617131f39b"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
 ]
 
 [[package]]
 name = "ac-plugin-ui"
-version = "0.1.10"
-source = "git+https://github.com/eriknihlen/openac-rust?rev=9bd16efeb3df25898102401e22b7d083be62f1b2#9bd16efeb3df25898102401e22b7d083be62f1b2"
+version = "0.2.21"
+source = "git+https://github.com/eriknihlen/OpenAC?rev=83a7ca33d599b10b0932ec16195ee7617131f39b#83a7ca33d599b10b0932ec16195ee7617131f39b"
 dependencies = [
+ "ac-plugin-icon",
  "fontdue",
- "miniz_oxide",
  "roxmltree",
  "thiserror",
  "ttf-parser",
 ]
+
+[[package]]
+name = "ac-plugin-version"
+version = "0.2.21"
+source = "git+https://github.com/eriknihlen/OpenAC?rev=83a7ca33d599b10b0932ec16195ee7617131f39b#83a7ca33d599b10b0932ec16195ee7617131f39b"
 
 [[package]]
 name = "adler2"
@@ -48,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "goarrow"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ac-plugin-abi",
  "ac-plugin-ui",
@@ -87,8 +102,8 @@ dependencies = [
 
 [[package]]
 name = "openac-plugin"
-version = "0.1.10"
-source = "git+https://github.com/eriknihlen/openac-rust?rev=9bd16efeb3df25898102401e22b7d083be62f1b2#9bd16efeb3df25898102401e22b7d083be62f1b2"
+version = "0.2.21"
+source = "git+https://github.com/eriknihlen/OpenAC?rev=83a7ca33d599b10b0932ec16195ee7617131f39b#83a7ca33d599b10b0932ec16195ee7617131f39b"
 dependencies = [
  "ac-plugin-abi",
  "ac-plugin-ui",

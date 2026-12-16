@@ -1,10 +1,10 @@
 {
   "id": "openac.goarrow",
   "displayName": "GoArrow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "entry": "goarrow.wasm",
-  "apiVersion": "1.6",
-  "minHostVersion": "0.1.11",
+  "apiVersion": "1.15",
+  "minHostVersion": "0.2.22",
   "permissionsVersion": 1,
   "permissions": [
     { "name": "chat", "note": "Sets a destination when you click map coordinates in chat, and answers /go in chat." },

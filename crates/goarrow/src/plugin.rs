@@ -23,6 +23,7 @@ use openac_plugin::{
 };
 
 use crate::commands;
+use crate::control::{self, ControlState};
 use crate::coords::{Coordinates, METRES_PER_MAP_UNIT, NavPosition};
 use crate::corrections::{self, ArrivalCorrection, AtlasCorrections, BlockedStep};
 use crate::data::{
@@ -39,6 +40,7 @@ use crate::location::{IndoorPosition, Location};
 use crate::map::MapOverlay;
 use crate::map_icons::MapIcons;
 use crate::navigator::{NavContext, NavSettings, Navigator};
+use crate::route::RouteStep;
 use crate::settings::{self, Settings};
 use crate::sprites::Sprites;
 use crate::text;
@@ -51,6 +53,8 @@ pub const VERB: &str = "go";
 pub const ALIAS: &str = "goarrow";
 /// The plugin's id.
 pub const PLUGIN_ID: &str = "openac.goarrow";
+/// Why a journey ended, when a destination was set during it.
+const ANOTHER_DESTINATION: &str = "another destination was chosen";
 /// The name a destination at the player's own position has.
 pub const CURRENT_LOCATION: &str = "Current Location";
 
@@ -151,11 +155,20 @@ impl Here {
     }
 }
 
-/// Go or Resume, queued for a frame.
+/// Route work queued for a frame, or until the graph is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Work {
+pub(crate) enum Work {
+    /// The Go button: walks when "Walk it" is on.
     Go,
+    /// The Resume button.
     Resume,
+    /// The control service's `plan`: shows the route, whatever "Walk it"
+    /// says.
+    Show,
+    /// Its `go`: walks it, whatever "Walk it" says.
+    Walk,
+    /// Its `resume` ([`Navigator::carry_on`]).
+    CarryOn,
 }
 
 /// A route search; its job is made once the graph is built.
@@ -210,6 +223,7 @@ pub struct GoArrow {
     recall_request_revision: i64,
     corrections: Vec<AtlasCorrections>,
     metadata: Option<CacheMetadata>,
+    pub(crate) control: ControlState,
 }
 
 impl Default for GoArrow {
@@ -243,6 +257,7 @@ impl Default for GoArrow {
             recall_request_revision: 0,
             corrections: Vec::new(),
             metadata: None,
+            control: ControlState::default(),
         }
     }
 }
@@ -275,6 +290,7 @@ impl Plugin for GoArrow {
         self.hud = Some(Hud::open(host, &self.settings)?);
         self.map = Some(MapOverlay::open(host, &self.settings)?);
         self.refresh_window(host);
+        control::offer(self, host);
         host.info("GoArrow enabled");
         Ok(())
     }
@@ -283,6 +299,7 @@ impl Plugin for GoArrow {
         self.ticks += 1;
         self.tick_started_ms = host.clock().monotonic_ms;
         self.step_loads(host);
+        control::run_next_step(self, host);
         let graph_ready = self.step_graph(host);
         if let Some((work, ready)) = self.pending_work
             && self.ticks >= ready
@@ -292,6 +309,9 @@ impl Plugin for GoArrow {
             match work {
                 Work::Go => self.execute_go(host),
                 Work::Resume => self.execute_resume(host),
+                Work::Show => self.execute_show(host),
+                Work::Walk => self.execute_walk(host, Navigator::start),
+                Work::CarryOn => self.execute_walk(host, Navigator::carry_on),
             }
         }
         if graph_ready {
@@ -317,6 +337,7 @@ impl Plugin for GoArrow {
             }
         }
         self.nav(host, |n, cx| n.tick(cx, TICK_SECONDS));
+        control::end_of_tick(self, host);
         if let Some(mut window) = self.window.take() {
             window.tick(self, host);
             self.window = Some(window);
@@ -397,7 +418,12 @@ impl Plugin for GoArrow {
                     self.destination.mark_object_unavailable();
                 }
             }
-            Event::PortalTransition(transition) => self.learn_recall(host, transition),
+            Event::PortalTransition(transition) => {
+                self.learn_recall(host, transition);
+                if transition.is_completed {
+                    self.control.landed();
+                }
+            }
             Event::Net(NetEvent::HttpCompleted(reply))
                 if self.download_handle == Some(reply.handle) =>
             {
@@ -405,6 +431,19 @@ impl Plugin for GoArrow {
                 self.download_finished(host, reply);
             }
             Event::LoginComplete => self.load_scoped_recalls(host),
+            // The navigator must not take the trip to the lifestone for the
+            // route's portal, nor walk on in the next stay.
+            Event::LocalPlayerDied(_) => {
+                self.cut_journey(host, "the character died");
+                self.control.died(self.ticks);
+            }
+            Event::Logoff => {
+                self.cut_journey(host, control::LEFT_THE_WORLD);
+                // What this character may not use, the next one may.
+                if self.finder.database().has_stay_blocked_steps() {
+                    self.finder.database_mut().clear_stay_blocked_steps();
+                }
+            }
             _ => {}
         }
         if let Some(mut window) = self.window.take() {
@@ -422,8 +461,11 @@ impl Plugin for GoArrow {
         self.nav(host, |n, cx| n.on_event(cx, &event));
     }
 
-    fn callback(&mut self, _host: &mut Host<'_>, callback: Callback) -> CallbackAnswer {
+    fn callback(&mut self, host: &mut Host<'_>, callback: Callback) -> CallbackAnswer {
         match callback {
+            Callback::ServiceRequest(request) if self.control.is_asked(&request) => {
+                CallbackAnswer::Service(Ok(control::answer(self, host, &request)))
+            }
             Callback::CommandComplete(call) => {
                 CallbackAnswer::Completions(commands::complete(self, &call.arguments))
             }
@@ -437,7 +479,9 @@ impl GoArrow {
 
     fn sync_nav_settings(&mut self) {
         self.nav_settings = NavSettings {
-            auto_navigate: self.settings.auto_navigate,
+            // A journey the control service asked for walks whatever the
+            // player's setting says, which stays as it is.
+            auto_navigate: self.settings.auto_navigate || self.control.walks_on(),
             use_navigation_automation: self.settings.use_navigation_automation,
             arrival_distance: self.settings.arrival_distance,
         };
@@ -456,7 +500,13 @@ impl GoArrow {
             finder: &mut self.finder,
             settings: &self.nav_settings,
         };
-        f(&mut self.navigator, &mut cx)
+        let result = f(&mut self.navigator, &mut cx);
+        if self.control.walks_on() {
+            // Whoever asked the service is told that the journey ended, so
+            // it has.
+            self.navigator.settle(&mut cx);
+        }
+        result
     }
 
     /// The navigator.
@@ -1054,12 +1104,7 @@ impl GoArrow {
     /// `/go block` and the window's Mark faulty: saves a route step as
     /// blocked and plans again without it. The chat line.
     pub fn block_route_step(&mut self, host: &mut Host<'_>, index: usize, note: &str) -> String {
-        let Some(step) = self
-            .destination
-            .current_route()
-            .and_then(|r| r.steps().get(index))
-            .cloned()
-        else {
+        let Some(step) = self.route_step(index) else {
             return format!("GoArrow: There is no route step {}.", index + 1);
         };
         let blocked = BlockedStep::from_route(&step, note);
@@ -1074,14 +1119,54 @@ impl GoArrow {
         {
             return error;
         }
-        self.nav(host, |n, cx| n.stop(cx));
-        self.cancel_route_jobs();
-        self.destination.clear_route();
-        self.last_preview_tick = None;
+        self.step_blocked(host, index, &step);
         format!(
             "GoArrow: Blocked step {} ({step}); the route will be recalculated without it.",
             index + 1
         )
+    }
+
+    /// The control service's `block`: keeps a route step out of the routes
+    /// until the character logs off, and saves nothing. False when
+    /// there is no such step or it is no stored route link.
+    pub(crate) fn avoid_route_step(
+        &mut self,
+        host: &mut Host<'_>,
+        index: usize,
+        note: &str,
+    ) -> bool {
+        let Some(step) = self.route_step(index) else {
+            return false;
+        };
+        if !self.is_stored_step(index) {
+            return false;
+        }
+        self.finder
+            .database_mut()
+            .add_stay_blocked_step(BlockedStep::from_route(&step, note));
+        self.step_blocked(host, index, &step);
+        true
+    }
+
+    /// Whether a route step is a link the searches can be kept off.
+    pub(crate) fn is_stored_step(&mut self, index: usize) -> bool {
+        self.route_step(index).is_some_and(|step| {
+            self.finder
+                .has_graph_step(&BlockedStep::from_route(&step, ""))
+        })
+    }
+
+    fn route_step(&self, index: usize) -> Option<RouteStep> {
+        self.destination
+            .current_route()
+            .and_then(|route| route.steps().get(index))
+            .cloned()
+    }
+
+    fn step_blocked(&mut self, host: &mut Host<'_>, index: usize, step: &RouteStep) {
+        self.end_journey(host, &format!("step {} ({step}) was blocked", index + 1));
+        self.destination.clear_route();
+        self.last_preview_tick = None;
     }
 
     /// `/go corrections save` and the window's Keep last arrival.
@@ -1138,9 +1223,15 @@ impl GoArrow {
 
     // ---- Destinations. ----
 
+    // Another destination, or none: what was said of an earlier journey
+    // there is over too.
+    fn leave_destination(&mut self, host: &mut Host<'_>, why: &str) {
+        if !self.end_journey(host, why) {
+            self.control.forget_journey();
+        }
+    }
+
     fn destination_changed(&mut self, host: &mut Host<'_>) {
-        self.pending_work = None;
-        self.cancel_route_jobs();
         self.last_preview_tick = None;
         self.settings.destination_name = self.destination.saved_name().to_owned();
         self.save_settings(host);
@@ -1151,7 +1242,7 @@ impl GoArrow {
         let Some(location) = self.finder.database().find_location(name) else {
             return false;
         };
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, ANOTHER_DESTINATION);
         self.destination.set_destination(location);
         self.destination_changed(host);
         say(host, &format!("GoArrow: Destination '{name}' set."));
@@ -1161,7 +1252,7 @@ impl GoArrow {
     /// Sets a place (the Places tab).
     pub fn set_destination_location(&mut self, host: &mut Host<'_>, location: Rc<Location>) {
         let name = location.name.clone();
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, ANOTHER_DESTINATION);
         self.destination.set_destination(location);
         self.destination_changed(host);
         say(host, &format!("GoArrow: Destination '{name}' set."));
@@ -1176,7 +1267,7 @@ impl GoArrow {
         ew: f64,
         display: Option<&str>,
     ) {
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, ANOTHER_DESTINATION);
         self.destination.set_coordinate(ns, ew, display);
         self.destination_changed(host);
     }
@@ -1225,14 +1316,14 @@ impl GoArrow {
         if !self.destination.set_object(id, &object.name, position) {
             return false;
         }
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, ANOTHER_DESTINATION);
         self.destination_changed(host);
         true
     }
 
     /// Clears the destination and its route.
     pub fn clear_destination(&mut self, host: &mut Host<'_>) {
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, "the destination was cleared");
         self.destination.clear_destination();
         self.destination_changed(host);
     }
@@ -1274,7 +1365,7 @@ impl GoArrow {
         }
         let mark = self.finder.database_mut().upsert_user_location(location);
         self.finder.invalidate_graph();
-        self.nav(host, |n, cx| n.stop(cx));
+        self.leave_destination(host, ANOTHER_DESTINATION);
         self.destination.set_destination(mark);
         self.destination_changed(host);
         true
@@ -1596,6 +1687,7 @@ impl GoArrow {
         // An idle re-plan under way would replace the route Go shows or
         // walks when it finished.
         self.cancel_route_jobs();
+        self.control.forget_journey();
         let here = Here::read(host);
         if let Some(from) = self.route_from.clone() {
             self.nav(host, |n, cx| n.stop(cx));
@@ -1606,7 +1698,19 @@ impl GoArrow {
             self.nav(host, |n, cx| n.plan_route(cx));
         } else if self.settings.auto_navigate {
             self.nav(host, |n, cx| n.start(cx));
-        } else if here.outdoors() {
+        } else {
+            self.show_route(host, &here);
+            return;
+        }
+        if here.available {
+            self.note_preview(Some(here.position));
+        }
+    }
+
+    /// Plans the route from where the character stands and shows it,
+    /// without walking.
+    fn show_route(&mut self, host: &mut Host<'_>, here: &Here) {
+        if here.outdoors() {
             // A search always shows the best route first; an earlier choice
             // among the alternatives is not carried into it.
             self.nav(host, |n, cx| n.stop(cx));
@@ -1623,11 +1727,96 @@ impl GoArrow {
         }
     }
 
-    /// Stop: ends the walk and any queued route work.
-    pub fn stop_navigation(&mut self, host: &mut Host<'_>) {
+    /// The control service's `plan`.
+    fn execute_show(&mut self, host: &mut Host<'_>) {
+        self.cancel_route_jobs();
+        let here = Here::read(host);
+        if self.destination.target_indoor_position().is_some() {
+            // Only the navigator knows whether this is its dungeon.
+            self.nav(host, |n, cx| n.stop(cx));
+            self.destination.clear_route();
+            self.nav(host, |n, cx| n.plan_route(cx));
+        } else {
+            self.show_route(host, &here);
+        }
+    }
+
+    /// The control service's `go` and `resume`.
+    fn execute_walk(
+        &mut self,
+        host: &mut Host<'_>,
+        begin: fn(&mut Navigator, &mut NavContext<'_, '_>),
+    ) {
+        self.cancel_route_jobs();
+        self.nav(host, begin);
+        let here = Here::read(host);
+        if here.available {
+            self.note_preview(Some(here.position));
+        }
+    }
+
+    /// Queues route work for the control service: it runs as soon as the
+    /// graph is built.
+    pub(crate) fn queue_work(&mut self, work: Work) {
+        self.pending_work = Some((work, self.ticks));
+    }
+
+    /// Whether queued route work has not begun yet.
+    pub(crate) fn is_work_queued(&self) -> bool {
+        self.pending_work.is_some()
+    }
+
+    /// Plans from where the character stands again, the window's From field
+    /// too.
+    pub(crate) fn route_from_here(&mut self) {
+        if self.route_from.take().is_some() {
+            self.destination.clear_route();
+            if let Some(window) = self.window.as_mut() {
+                window.reset_from();
+            }
+        }
+    }
+
+    /// Ends the journey, the route work queued or under way, and what the
+    /// control service has queued. True when a journey was under way or had
+    /// got stuck (not one that arrived, nor a route only shown); `why` is
+    /// then what the service says of its end.
+    pub(crate) fn end_journey(&mut self, host: &mut Host<'_>, why: &str) -> bool {
+        let queued = self.pending_work.is_some_and(|(work, _)| match work {
+            Work::Walk | Work::CarryOn => true,
+            Work::Go | Work::Resume => self.settings.auto_navigate,
+            Work::Show => false,
+        });
+        let view = self.navigator.view();
+        let journey = queued || (view.journey_asked && !view.has_arrived);
         self.pending_work = None;
         self.cancel_route_jobs();
         self.nav(host, |n, cx| n.stop(cx));
+        self.control.journey_ended(journey, why);
+        journey
+    }
+
+    /// The character died or left the world: the journey ends, and its
+    /// route with it, which began somewhere else. One that has arrived
+    /// stays so, and nothing is planned again.
+    fn cut_journey(&mut self, host: &mut Host<'_>, why: &str) {
+        if self.navigator.view().has_arrived {
+            self.pending_work = None;
+            self.cancel_route_jobs();
+            self.nav(host, |n, cx| n.rest(cx));
+            self.control.journey_ended(false, why);
+            return;
+        }
+        if self.end_journey(host, why) {
+            say(host, &format!("GoArrow: Navigation stopped: {why}."));
+        }
+        self.destination.clear_route();
+        self.last_preview_tick = None;
+    }
+
+    /// Stop: ends the walk and any queued route work.
+    pub fn stop_navigation(&mut self, host: &mut Host<'_>) {
+        self.end_journey(host, "the player stopped it");
     }
 
     /// Resume: carries on after an interaction or a pause.
@@ -1649,6 +1838,7 @@ impl GoArrow {
 
     fn execute_resume(&mut self, host: &mut Host<'_>) {
         self.cancel_route_jobs();
+        self.control.player_resumed();
         self.nav(host, |n, cx| n.resume(cx));
     }
 
@@ -1689,10 +1879,8 @@ impl GoArrow {
 
     /// Plans from a place (one of the map's, or a map point).
     pub fn set_route_from_location(&mut self, host: &mut Host<'_>, location: Rc<Location>) {
-        self.pending_work = None;
-        self.cancel_route_jobs();
+        self.end_journey(host, "another start was chosen for the route");
         self.last_preview_tick = None;
-        self.nav(host, |n, cx| n.stop(cx));
         self.route_from = Some(location);
         self.destination.clear_route();
     }

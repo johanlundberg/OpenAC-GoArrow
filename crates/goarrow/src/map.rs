@@ -613,6 +613,7 @@ impl MapOverlay {
             offset,
             start_visible: settings.map_visible,
             accepts_pointer_input: !settings.hud_click_through,
+            in_markup: false,
         })?;
         canvas.listen_pointer(host, !settings.hud_click_through);
         let image = host.image_client_art(WORLD_MAP);

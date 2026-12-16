@@ -256,6 +256,7 @@ impl Hud {
             offset,
             start_visible: settings.hud_visible,
             accepts_pointer_input: !settings.hud_click_through,
+            in_markup: false,
         })?;
         canvas.listen_pointer(host, !settings.hud_click_through);
         let palette = HudPalette::of(&host.theme());

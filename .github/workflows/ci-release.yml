@@ -51,7 +51,7 @@ jobs:
 
       # plugincheck is the launcher's own install rules, and it loads the
       # module to check its imports against plugin.json. Take it from the
-      # openAC-rust commit the plugin is built against. It links the client's
+      # OpenAC commit the plugin is built against. It links the client's
       # plugin host, which needs these headers on Linux.
       - name: Install plugincheck
         run: |
@@ -59,7 +59,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libasound2-dev
           rev="$(sed -n 's/^openac-plugin = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)"
           test -n "$rev"
-          cargo install --locked --git https://github.com/eriknihlen/openac-rust --rev "$rev" plugincheck
+          cargo install --locked --git https://github.com/eriknihlen/OpenAC --rev "$rev" plugincheck
 
       # A release that fails here would be refused by every player's launcher.
       # The window's markup is built into the module, so this is the package.
@@ -79,10 +79,10 @@ jobs:
           path: ${{ runner.temp }}/release-assets
           if-no-files-found: error
 
-  # Check against openAC-rust main as well as the pinned commit. A breaking
+  # Check against OpenAC main as well as the pinned commit. A breaking
   # change on main must fail before this workflow publishes a release.
   forward-compat:
-    name: Build and test against openAC-rust main
+    name: Build and test against OpenAC main
     runs-on: ubuntu-latest
 
     steps:
@@ -97,9 +97,9 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
 
-      - name: Follow openAC-rust main
+      - name: Follow OpenAC main
         run: |
-          sed -i -E 's|(git = "https://github.com/eriknihlen/openac-rust"), rev = "[0-9a-f]+"|\1, branch = "main"|' Cargo.toml
+          sed -i -E 's|(git = "https://github.com/eriknihlen/OpenAC"), rev = "[0-9a-f]+"|\1, branch = "main"|' Cargo.toml
           grep -q 'branch = "main"' Cargo.toml
 
       - name: Run tests against main
@@ -155,7 +155,7 @@ jobs:
           previous="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | grep '^wasm-v' | sort -V | tail -n1)"
           gh release create "$GITHUB_REF_NAME" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "GoArrow $VERSION (WebAssembly, OpenAC-rust)" \
+            --title "GoArrow $VERSION (WebAssembly, OpenAC)" \
             --generate-notes \
             --notes-start-tag "$previous" \
             --latest=false

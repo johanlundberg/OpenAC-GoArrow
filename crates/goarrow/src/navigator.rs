@@ -209,6 +209,26 @@ pub struct NavView {
     /// The client's planned path to the indoor target, while there is one
     /// (the navigator asks for previews only while a window is attached).
     pub indoor_preview: Option<IndoorPreview>,
+    /// Go or Resume asked for the journey these fields tell of: set until a
+    /// stop or a plan, also once it has arrived or failed.
+    pub journey_asked: bool,
+    /// The journey goes on by itself: it walks, uses something, or waits
+    /// for something it looks at again every tick.
+    pub under_way: bool,
+    /// Something else ended the walk: the player moved the character, or
+    /// another walk took over.
+    pub ended_by_other: bool,
+    /// The portal or recall to use could not be told apart: it waits for
+    /// the player to take it.
+    pub needs_hand: bool,
+    /// The door opened for a blocked walk, while it is waited for.
+    pub waiting_for_door: Option<String>,
+    /// Why the last Go, plan or leg could not begin, where the log says it
+    /// and nothing has failed since ([`NavView::failure_reason`]).
+    pub refusal: Option<String>,
+    /// Why the journey ended, once nothing can set it going by itself any
+    /// more ([`Navigator::settle`]).
+    pub settled: Option<String>,
 }
 
 /// The client's planned indoor path, as the window lists it.
@@ -318,6 +338,13 @@ pub struct Navigator {
     walked_into_portal: bool,
     // The portals and recalls taken in this navigation (Go to Stop).
     taken: Vec<String>,
+    // What the view tells of the journey besides its walk.
+    journey_asked: bool,
+    ended_by_other: bool,
+    refusal: String,
+    // The failure reason as the refusal found it: a later one is newer.
+    refusal_after: String,
+    settled: Option<String>,
     // The object table (inventory included) as read once in this call.
     objects: RefCell<Option<Rc<[WorldObject]>>>,
 }
@@ -386,6 +413,11 @@ impl Default for Navigator {
             arrival_check: None,
             walked_into_portal: false,
             taken: Vec::new(),
+            journey_asked: false,
+            ended_by_other: false,
+            refusal: String::new(),
+            refusal_after: String::new(),
+            settled: None,
             objects: RefCell::new(None),
         }
     }
@@ -670,6 +702,7 @@ impl Navigator {
     /// reason is in [`NavView::failure_reason`].
     pub fn plan_route(&mut self, cx: &mut NavContext<'_, '_>) -> bool {
         self.forget_objects();
+        self.begin_request(false);
         let planned = self.plan(cx);
         self.refresh_view(cx);
         self.forget_objects();
@@ -680,15 +713,29 @@ impl Navigator {
     pub fn start(&mut self, cx: &mut NavContext<'_, '_>) {
         self.forget_objects();
         self.taken.clear();
+        self.begin_request(cx.destination.has_destination());
         self.start_navigation(cx);
         self.refresh_view(cx);
         self.forget_objects();
+    }
+
+    /// Goes on with a journey that stopped, for a caller that cannot have
+    /// taken the route's portal by hand: as [`Navigator::resume`], but one
+    /// that waits for the player to take a portal, or that Resume would
+    /// leave alone, is planned again from where the character stands.
+    pub fn carry_on(&mut self, cx: &mut NavContext<'_, '_>) {
+        if self.needs_hand() || !self.can_resume(cx) {
+            self.start(cx);
+        } else {
+            self.resume(cx);
+        }
     }
 
     /// Stop: ends the walk and every wait.
     pub fn stop(&mut self, cx: &mut NavContext<'_, '_>) {
         self.forget_objects();
         self.stop_walk(cx.host);
+        self.begin_request(false);
         self.refresh_view(cx);
         self.forget_objects();
     }
@@ -696,6 +743,9 @@ impl Navigator {
     /// Resume: carries on after an interaction or a pause.
     pub fn resume(&mut self, cx: &mut NavContext<'_, '_>) {
         self.forget_objects();
+        if self.can_resume(cx) {
+            self.begin_request(true);
+        }
         self.resume_navigation(cx);
         self.refresh_view(cx);
         self.forget_objects();
@@ -708,6 +758,81 @@ impl Navigator {
         self.complete_interaction(cx, start_next_leg);
         self.refresh_view(cx);
         self.forget_objects();
+    }
+
+    // A Go, a Resume, a plan or a stop begins afresh what the view tells of
+    // the journey.
+    fn begin_request(&mut self, journey: bool) {
+        self.journey_asked = journey;
+        self.ended_by_other = false;
+        self.refusal.clear();
+        self.settled = None;
+    }
+
+    // The refusal, unless something failed after it.
+    fn newest_refusal(&self) -> Option<&str> {
+        (!self.refusal.is_empty() && self.refusal_after == self.failure_reason)
+            .then_some(self.refusal.as_str())
+    }
+
+    /// Takes a journey that has ended by itself at its word: one that is
+    /// stuck, was ended by another or has arrived waits for nothing more.
+    /// Without this a portal taken by hand, or a way found out of doors,
+    /// sets a stuck one going again, as the player's journeys do. What the
+    /// view says of the end stays; [`Navigator::resume`] begins anew.
+    pub fn settle(&mut self, cx: &mut NavContext<'_, '_>) {
+        if !self.journey_asked || !self.go_requested {
+            return;
+        }
+        if self.has_arrived {
+            // A last portal's arrival may still turn out wrong.
+            if self.arrival_check.is_none() {
+                self.rest(cx);
+            }
+            return;
+        }
+        if self.is_under_way() && !self.ended_by_other {
+            return;
+        }
+        let failure = self.failure_reason.clone();
+        let reason = self.newest_refusal().unwrap_or(&failure).to_owned();
+        self.stop_walk(cx.host);
+        self.failure_reason = failure;
+        self.settled = Some(reason);
+        self.refresh_view(cx);
+    }
+
+    /// Ends every wait of a journey that has arrived, which stays arrived.
+    pub fn rest(&mut self, cx: &mut NavContext<'_, '_>) {
+        let arrived = self.has_arrived;
+        self.stop_walk(cx.host);
+        self.has_arrived = arrived;
+        self.refresh_view(cx);
+    }
+
+    // Logs why nothing begins, and keeps it for the view.
+    fn refuse(&mut self, host: &mut Host<'_>, why: &str) {
+        host.warn(&format!("GoArrow: {why}"));
+        why.clone_into(&mut self.refusal);
+        self.refusal_after.clone_from(&self.failure_reason);
+    }
+
+    // It waits for a portal or recall it could not tell apart: nothing
+    // happens until the character takes it some other way.
+    fn needs_hand(&self) -> bool {
+        self.waiting_for_interaction && self.active_interaction_object_id == 0
+    }
+
+    // Whether the journey goes on without being asked again.
+    fn is_under_way(&self) -> bool {
+        let identifying = self.pending_identification != 0
+            && self.clock - self.pending_identification_started < IDENTIFICATION_RETRY_SECONDS;
+        self.is_navigating
+            || (self.waiting_for_interaction && !self.needs_hand())
+            || self.door_wait.is_some()
+            || (self.go_requested
+                && !self.has_arrived
+                && (self.paused_for_outdoor_route || identifying))
     }
 
     /// Every tick: follows the walk, the waits and the dungeon search, then
@@ -1023,6 +1148,13 @@ impl Navigator {
             indoor_preview_target: preview_target,
             last_report: ours.then_some(report),
             indoor_preview: self.preview.view().cloned(),
+            journey_asked: self.journey_asked,
+            under_way: self.is_under_way(),
+            ended_by_other: self.ended_by_other,
+            needs_hand: self.needs_hand(),
+            waiting_for_door: self.door_wait.as_ref().map(|door| door.name.clone()),
+            refusal: self.newest_refusal().map(str::to_owned),
+            settled: self.settled.clone(),
         };
     }
 
@@ -1116,6 +1248,7 @@ impl Navigator {
     }
 
     fn plan_from_here(&mut self, cx: &mut NavContext<'_, '_>) -> bool {
+        self.refusal.clear();
         let snapshot = cx.host.navigation();
         if cx.destination.target().is_none() || !snapshot.is_available {
             return false;
@@ -1181,16 +1314,19 @@ impl Navigator {
                 .target_object_position()
                 .is_some_and(|p| !p.is_outdoor)
         {
-            cx.host
-                .warn("GoArrow: Indoor destination is outside the current dungeon.");
+            self.refuse(
+                cx.host,
+                "Indoor destination is outside the current dungeon.",
+            );
             return false;
         }
         // The Atlas graph has outdoor map coordinates but no indoor cells
         // or floors: an indoor map coordinate would attach the route to
         // whichever outdoor entrance happens to be closest on the map.
         if snapshot.is_portal_space || !snapshot.position.is_outdoor {
-            cx.host.warn(
-                "GoArrow: Outdoor route planning is paused while indoors or in portal space.",
+            self.refuse(
+                cx.host,
+                "Outdoor route planning is paused while indoors or in portal space.",
             );
             return false;
         }
@@ -1198,7 +1334,7 @@ impl Navigator {
         let current = current_location(&snapshot.position);
         cx.destination.calculate_route(&current, cx.finder);
         if !has_steps(cx.destination) {
-            cx.host.warn("GoArrow: No route found.");
+            self.refuse(cx.host, "No route found.");
             return false;
         }
         true
@@ -1211,8 +1347,7 @@ impl Navigator {
         }
         let start = cx.host.navigation();
         if !start.is_available {
-            cx.host
-                .warn("GoArrow: Navigation automation unavailable (not in world?)");
+            self.refuse(cx.host, "Navigation automation unavailable (not in world?)");
             return;
         }
         if self.is_navigating {
@@ -1848,10 +1983,14 @@ impl Navigator {
             .go_to_place(place.clone(), cx.settings.arrival_distance as f32);
         if status != NavigationStatus::Accepted {
             self.is_navigating = false;
-            cx.host.warn(&format!(
-                "GoArrow: Navigation request was {}.",
-                status_name(status)
-            ));
+            self.refuse(
+                cx.host,
+                &format!("Navigation request was {}.", status_name(status)),
+            );
+            if status == NavigationStatus::Held {
+                self.refusal
+                    .push_str(" Another plugin's or the player's walk is under way.");
+            }
             return;
         }
         self.active_sequence = cx.host.go_to_report().sequence;
@@ -2924,6 +3063,7 @@ impl Navigator {
                 }
                 GoToState::Blocked | GoToState::Interrupted | GoToState::Stopped => {
                     self.stop_walk(cx.host);
+                    self.ended_by_other = report.state != GoToState::Blocked;
                     self.failure_reason =
                         reason.map_or_else(|| state_name(report.state), str::to_owned);
                 }
@@ -3077,6 +3217,8 @@ impl Navigator {
             self.is_navigating = false;
             self.indoor_walk = false;
             self.indoor_route_leg = false;
+            self.ended_by_other =
+                matches!(report.state, GoToState::Interrupted | GoToState::Stopped);
             self.failure_reason = reason.map_or_else(|| state_name(report.state), str::to_owned);
             if detour_exhausted {
                 self.failure_reason.push_str(&format!(
@@ -3101,6 +3243,7 @@ impl Navigator {
     fn taken_over(&mut self, cx: &mut NavContext<'_, '_>) {
         self.is_navigating = false;
         self.stop_walk(cx.host);
+        self.ended_by_other = true;
         self.failure_reason = "Another walk took over.".to_owned();
         cx.host
             .chat_post("GoArrow: Navigation stopped: another walk took over.");

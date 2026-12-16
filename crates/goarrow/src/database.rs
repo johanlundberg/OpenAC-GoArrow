@@ -261,6 +261,7 @@ pub struct LocationDatabase {
     session_arrivals: HashMap<i32, Coordinates>,
     blocked_steps: Vec<BlockedStep>,
     session_blocked_steps: Vec<BlockedStep>,
+    stay_blocked_steps: Vec<BlockedStep>,
     atlas_loaded: bool,
 }
 
@@ -326,11 +327,12 @@ impl LocationDatabase {
     }
 
     /// The steps route searches must not use: the corrections file's, then
-    /// this session's.
+    /// this session's, then those of the character's stay in the world.
     pub fn blocked_steps(&self) -> impl Iterator<Item = &BlockedStep> {
         self.blocked_steps
             .iter()
             .chain(self.session_blocked_steps.iter())
+            .chain(self.stay_blocked_steps.iter())
     }
 
     /// Unblocks this session's blocks of steps that leave from an Atlas
@@ -343,6 +345,23 @@ impl LocationDatabase {
     /// Blocks a step until the plugin is next loaded; nothing is saved.
     pub fn add_session_blocked_step(&mut self, step: BlockedStep) {
         self.session_blocked_steps.push(step);
+    }
+
+    /// Blocks a step for the character's stay in the world (the control
+    /// service's `block`); nothing is saved.
+    pub fn add_stay_blocked_step(&mut self, step: BlockedStep) {
+        self.stay_blocked_steps.push(step);
+    }
+
+    /// Whether steps are blocked for the character's stay.
+    #[must_use]
+    pub fn has_stay_blocked_steps(&self) -> bool {
+        !self.stay_blocked_steps.is_empty()
+    }
+
+    /// The stay is over: what was blocked for it is open again.
+    pub fn clear_stay_blocked_steps(&mut self) {
+        self.stay_blocked_steps.clear();
     }
 
     /// Sets the corrections: arrivals by Atlas id replace the Atlas values
